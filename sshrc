@@ -1,93 +1,146 @@
 #!/usr/bin/env bash
+# Build the files the server needs in the directory $1, then archive them as
+# $1/payload.tgz: ~/.sshrc and ~/.sshrc.d, this script (so sshrc works again
+# from the server), and the two shell start-up files that source ~/.sshrc.
+# Everything travels in one compressed archive, so the script and start-up
+# files cost a few hundred bytes instead of their full encoded size.
+function sshrc_archive() {
+    local stage=$1 root=$1/root
+    mkdir "$root" || return 1
+    ln -s "$SSHHOME/.sshrc" "$root/.sshrc" || return 1
+    if [ -d "$SSHHOME/.sshrc.d" ]; then
+        ln -s "$SSHHOME/.sshrc.d" "$root/.sshrc.d" || return 1
+    fi
+    cp "${BASH_SOURCE[0]}" "$root/sshrc" && chmod +x "$root/sshrc" || return 1
+    {
+        cat << 'EOF'
+if [ -r /etc/profile ]; then source /etc/profile; fi
+if [ -r ~/.bash_profile ]; then source ~/.bash_profile
+elif [ -r ~/.bash_login ]; then source ~/.bash_login
+elif [ -r ~/.profile ]; then source ~/.profile
+fi
+export PATH=$PATH:$SSHHOME
+source $SSHHOME/.sshrc;
+EOF
+        printf '%s\n' "$CMDARG"
+    } > "$root/sshrc.bashrc" || return 1
+    cat << 'EOF' > "$root/bashsshrc" || return 1
+#!/usr/bin/env bash
+exec bash --rcfile <(echo '
+[ -r /etc/profile ] && source /etc/profile
+if [ -r ~/.bash_profile ]; then source ~/.bash_profile
+elif [ -r ~/.bash_login ]; then source ~/.bash_login
+elif [ -r ~/.profile ]; then source ~/.profile
+fi
+source '$SSHHOME'/.sshrc;
+export PATH=$PATH:'$SSHHOME'
+') "$@"
+EOF
+    chmod +x "$root/bashsshrc" || return 1
+    local files=".sshrc sshrc sshrc.bashrc bashsshrc"
+    if [ -e "$root/.sshrc.d" ]; then
+        files="$files .sshrc.d"
+    fi
+    # -h sends what the symlinks point to; $files is a space-separated list
+    # shellcheck disable=SC2086
+    tar czf "$stage/payload.tgz" -h -C "$root" $files || {
+        echo >&2 "sshrc: failed to archive the files in $SSHHOME"
+        return 1
+    }
+}
+
+# Print the script that the server runs on login. $1 is shell code that sets
+# SSHHOME to a new private directory, and $2 is shell code that fills it.
+# Single quotes throughout: the server expands all of this itself.
+# shellcheck disable=SC2016
+function sshrc_remote_cmd() {
+    local welcome=
+    if [ -z "$CMDARG" ] && [ ! -e "$SSHHOME/.sshrc.d/.hushlogin" ]; then
+        welcome='
+if [ ! -e ~/.hushlogin ]; then
+    if [ -e /etc/motd ]; then cat /etc/motd; fi
+    if [ -e /etc/update-motd.d ]; then run-parts /etc/update-motd.d/ 2>/dev/null; fi
+    last -F "$USER" 2>/dev/null | grep -v "still logged in" | head -n1 | awk '\''{print "Last login:",$4,$5,$6,$7,$8,"from",$3;}'\''
+fi'
+    fi
+    printf '%s\n' "$welcome" "$1" \
+        'export SSHHOME' \
+        'export SSHRCCLEANUP="$SSHHOME"' \
+        'trap '\''rm -rf "$SSHRCCLEANUP"; exit'\'' 0' \
+        "$2" \
+        'bash --rcfile "$SSHHOME/sshrc.bashrc"'
+}
+
 function sshrc() {
     local SSHHOME=${SSHHOME:=~}
-    if [ -f "$SSHHOME/.sshrc" ]; then
-        local files=.sshrc
-        if [ -d "$SSHHOME/.sshrc.d" ]; then
-            files="$files .sshrc.d"
-        fi
-        if [ -z "$CMDARG" ] && [ ! -e "$SSHHOME/.sshrc.d/.hushlogin" ]; then
-            WELCOME_MSG="
-                if [ ! -e ~/.hushlogin ]; then
-                    if [ -e /etc/motd ]; then cat /etc/motd; fi
-                    if [ -e /etc/update-motd.d ]; then run-parts /etc/update-motd.d/ 2>/dev/null; fi
-                    last -F \$USER 2>/dev/null | grep -v 'still logged in' | head -n1 | awk '{print \"Last login:\",\$4,\$5,\$6,\$7,\$8,\"from\",\$3;}'
-                fi
-                "
-        else
-            WELCOME_MSG=""
-        fi
-        local payload remote_cmd
-        # $files is deliberately unquoted: it is a space-separated list of names
-        # shellcheck disable=SC2086
-        payload=$(tar czf - -h -C "$SSHHOME" $files | openssl enc -base64; exit "${PIPESTATUS[0]}") || {
-            echo >&2 "sshrc: failed to archive $files in $SSHHOME"
-            return 1
-        }
-        # The script below is sent to the server as a single double-quoted
-        # string with \$ escapes for what the server must expand itself. The
-        # base64 blobs are spliced in by ending the double quote, writing a
-        # $'...' literal around a $(...) that runs here, and reopening it.
-        # ShellCheck warns about that pattern, but it is intended.
-        # shellcheck disable=SC1078,SC1079,SC2027
-        remote_cmd="
-            command -v openssl >/dev/null 2>&1 || { echo >&2 \"sshrc requires openssl to be installed on the server, but it's not. Aborting.\"; exit 1; }
-            $WELCOME_MSG
-            SSHHOME=\$(mktemp -d -t .$(whoami).sshrc.XXXX) || { echo >&2 \"sshrc: mktemp failed on the server. Aborting.\"; exit 1; }
-            export SSHHOME
-            export SSHRCCLEANUP=\$SSHHOME
-            trap \"rm -rf \$SSHRCCLEANUP; exit\" 0
-            echo $'"$(openssl enc -base64 < "${BASH_SOURCE[0]}")"' | tr -s ' ' $'\n' | openssl enc -base64 -d > \$SSHHOME/sshrc
-            chmod +x \$SSHHOME/sshrc
-
-            echo $'"$( cat << 'EOF' | openssl enc -base64
-                if [ -r /etc/profile ]; then source /etc/profile; fi
-                if [ -r ~/.bash_profile ]; then source ~/.bash_profile
-                elif [ -r ~/.bash_login ]; then source ~/.bash_login
-                elif [ -r ~/.profile ]; then source ~/.profile
-                fi
-                export PATH=$PATH:$SSHHOME
-                source $SSHHOME/.sshrc;
-EOF
-                )"' | tr -s ' ' $'\n' | openssl enc -base64 -d > \$SSHHOME/sshrc.bashrc
-
-            echo $'"$( cat << 'EOF' | openssl enc -base64
-#!/usr/bin/env bash
-                exec bash --rcfile <(echo '
-                [ -r /etc/profile ] && source /etc/profile
-                if [ -r ~/.bash_profile ]; then source ~/.bash_profile
-                elif [ -r ~/.bash_login ]; then source ~/.bash_login
-                elif [ -r ~/.profile ]; then source ~/.profile
-                fi
-                source '$SSHHOME'/.sshrc;
-                export PATH=$PATH:'$SSHHOME'
-                ') "$@"
-EOF
-                )"' | tr -s ' ' $'\n' | openssl enc -base64 -d > \$SSHHOME/bashsshrc
-            chmod +x \$SSHHOME/bashsshrc
-
-            echo $'"$payload"' | tr -s ' ' $'\n' | openssl enc -base64 -d | tar mxzf - -C \$SSHHOME
-            export SSHHOME=\$SSHHOME
-            echo $'"$(printf '%s\n' "$CMDARG" | openssl enc -base64)"' | tr -s ' ' $'\n' | openssl enc -base64 -d >> \$SSHHOME/sshrc.bashrc
-            bash --rcfile \$SSHHOME/sshrc.bashrc
-            "
-        # The whole payload travels as a single ssh argument, so the limit that
-        # matters is the length of that argument (Linux caps one argument at
-        # 128KiB, MAX_ARG_STRLEN), on both this machine and the server, not
-        # ARG_MAX, which is for all arguments combined. Check the real size.
-        local max_cmd_size=${SSHRC_MAX_CMD_SIZE:-131072}
-        local cmd_size
-        cmd_size=$(printf %s "$remote_cmd" | LC_ALL=C wc -c)
-        if [ "$cmd_size" -ge "$max_cmd_size" ]; then
-            echo >&2 ".sshrc.d and .sshrc files are too large to send"
-            echo >&2 "command size: $cmd_size bytes, limit: $max_cmd_size bytes (override with SSHRC_MAX_CMD_SIZE)"
-            return 1
-        fi
-        ssh -t "${SSHARGS[@]}" -- "$DOMAIN" "$remote_cmd"
-    else
+    if [ ! -f "$SSHHOME/.sshrc" ]; then
         echo "No such file: $SSHHOME/.sshrc" >&2
         return 1
     fi
+    local stage
+    stage=$(mktemp -d "${TMPDIR:-/tmp}/sshrc.XXXXXX") || {
+        echo >&2 "sshrc: mktemp failed. Aborting."
+        return 1
+    }
+    if ! sshrc_archive "$stage"; then
+        rm -rf "$stage"
+        return 1
+    fi
+    # The server's directory is named after the local user, as it always was.
+    local template
+    template=".$(whoami).sshrc.XXXX"
+    # The payload is base64 without line breaks, so it can be spliced into a
+    # single-quoted string as it is: base64 never contains a quote.
+    local payload remote_cmd
+    payload=$(openssl enc -base64 -A < "$stage/payload.tgz") || {
+        echo >&2 "sshrc: failed to encode the archive"
+        rm -rf "$stage"
+        return 1
+    }
+    remote_cmd=$(sshrc_remote_cmd \
+        "command -v openssl >/dev/null 2>&1 || { echo >&2 \"sshrc requires openssl to be installed on the server, but it's not. Aborting.\"; exit 1; }
+SSHHOME=\$(mktemp -d -t '$template') || { echo >&2 'sshrc: mktemp failed on the server. Aborting.'; exit 1; }" \
+        "printf '%s' '$payload' | openssl enc -base64 -d -A | tar mxzf - -C \"\$SSHHOME\" || { echo >&2 'sshrc: failed to unpack the files on the server. Aborting.'; exit 1; }")
+    # The whole payload travels as a single ssh argument, so the limit that
+    # matters is the length of that argument (Linux caps one argument at
+    # 128KiB, MAX_ARG_STRLEN), on both this machine and the server, not
+    # ARG_MAX, which is for all arguments combined. Check the real size.
+    local max_cmd_size=${SSHRC_MAX_CMD_SIZE:-131072}
+    local cmd_size
+    cmd_size=$(printf %s "$remote_cmd" | LC_ALL=C wc -c)
+    if [ "$cmd_size" -lt "$max_cmd_size" ]; then
+        rm -rf "$stage"
+        ssh -t "${SSHARGS[@]}" -- "$DOMAIN" "$remote_cmd"
+        return
+    fi
+    # Too large for one argument: send the archive over the standard input
+    # of a first connection, which unpacks it and prints the directory, then
+    # log in with a second connection that only names that directory. This
+    # costs a second login (use ControlMaster to share one connection).
+    local dir
+    # shellcheck disable=SC2016  # expanded by the server
+    dir=$(ssh "${SSHARGS[@]}" -- "$DOMAIN" \
+        'd=$(mktemp -d -t '"'$template'"') || exit 1
+if tar mxzf - -C "$d"; then printf "%s\n" "$d"; else rm -rf "$d"; exit 1; fi' \
+        < "$stage/payload.tgz" | tail -n 1)
+    rm -rf "$stage"
+    case $dir in
+    /*) ;;
+    *)
+        echo >&2 "sshrc: failed to upload $cmd_size bytes of .sshrc and .sshrc.d files"
+        return 1
+        ;;
+    esac
+    case $dir in
+    *\'* | *[[:space:]]*)
+        echo >&2 "sshrc: the server returned an unexpected directory name: $dir"
+        return 1
+        ;;
+    esac
+    ssh -t "${SSHARGS[@]}" -- "$DOMAIN" "$(sshrc_remote_cmd \
+        "SSHHOME='$dir'
+[ -d \"\$SSHHOME\" ] || { echo >&2 'sshrc: the uploaded files are missing on the server. Aborting.'; exit 1; }" \
+        :)"
 }
 
 # The ssh options that take a value (e.g. -p 22), one letter each. Every other

@@ -76,7 +76,17 @@ check "sshrc: bundled -qp 22 parsed" file_contains 'bundle-ok' "$work/out3"
 run_session "$work/out4" bash "$repo/sshrc" "${ssh_opts[@]}" -p22 -- "$SSHRC_TEST_HOST"
 check "sshrc: -p22 and -- parsed" file_contains 'bundle-ok' "$work/out4"
 
-# 5. moshrc: same as test 1 over a real mosh session
+# 5. sshrc: a payload too large for one argument is uploaded first
+mkdir -p "$work/big/.sshrc.d"
+echo 'FROMRC=yes' > "$work/big/.sshrc"
+echo cfg > "$work/big/.sshrc.d/conf"
+head -c 150000 /dev/urandom > "$work/big/.sshrc.d/blob"
+session_input='echo "rc=$FROMRC conf=$(cat $SSHHOME/.sshrc.d/conf) blob=$(wc -c < $SSHHOME/.sshrc.d/blob)"; exit'
+printf '%s\n' "$session_input" |
+  SSHHOME="$work/big" timeout 60 script -qec "stty rows 24 cols 80; $(printf '%q ' bash "$repo/sshrc" "${ssh_opts[@]}" "$SSHRC_TEST_HOST")" /dev/null > "$work/out5"
+check "sshrc: oversized payload uploaded and delivered" file_contains 'rc=yes conf=cfg blob=150000' "$work/out5"
+
+# 6. moshrc: same as test 1 over a real mosh session
 if command -v mosh >/dev/null; then
   session_input='echo "rc=$FROMRC conf=$(cat $SSHHOME/.sshrc.d/conf)"; exit'
   run_session "$work/out5" bash "$repo/moshrc" --ssh="ssh ${ssh_opts[*]}" "$SSHRC_TEST_HOST"
@@ -85,7 +95,7 @@ else
   echo "skip - mosh not installed"
 fi
 
-# 6. Nothing left behind in the server's /tmp
+# 7. Nothing left behind in the server's /tmp
 sleep 1
 check "no sshrc directories left in /tmp" test "$(leftovers)" -eq "$leftovers_before"
 

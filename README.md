@@ -37,7 +37,7 @@ You can use this to set environment variables, define functions, and run post-lo
 
 ## Advanced configuration
 
-Your most import configuration files (e.g. vim, inputrc) may not be bash scripts. Put them in ~/.sshrc.d and sshrc will copy them to a (guaranteed) unique folder in the server's /tmp directory after login. You can find them at `$SSHHOME/.sshrc.d`. You can usually tell programs to load their configuration from the $SSHHOME/.sshrc.d directory by setting the right environment variables. Putting too much data in ~/.sshrc.d will slow down your login times. sshrc refuses to connect if the compressed, encoded payload exceeds 128KiB (the Linux limit for a single command-line argument, which applies to both client and server); roughly 90kB of compressed files. Set `SSHRC_MAX_CMD_SIZE` to change the limit if you know both ends support more (e.g. macOS to macOS).
+Your most import configuration files (e.g. vim, inputrc) may not be bash scripts. Put them in ~/.sshrc.d and sshrc will copy them to a (guaranteed) unique folder in the server's /tmp directory after login. You can find them at `$SSHHOME/.sshrc.d`. You can usually tell programs to load their configuration from the $SSHHOME/.sshrc.d directory by setting the right environment variables. Putting too much data in ~/.sshrc.d will slow down your login times. Normally everything travels inside the ssh command line, which Linux caps at 128KiB for a single argument on both client and server; that fits roughly 95kB of compressed files. A larger payload is uploaded over the standard input of a first ssh connection, and a second connection then logs in; enable `ControlMaster` in your ssh config so you only authenticate once. `SSHRC_MAX_CMD_SIZE` sets the size above which sshrc switches to the upload (default 131072).
 
 ### Vim
 
@@ -112,8 +112,8 @@ You may have different configurations for different servers. I recommend the fol
 
 ## Known limitations
 
-* **Your files are visible in process listings.** The contents of `~/.sshrc` and `~/.sshrc.d` travel inside the ssh command line, so other users on your machine and on the server may be able to read them via `ps` or `/proc/<pid>/cmdline` while the session starts. Do not put secrets (tokens, passwords, private keys) in them.
-* **Size limit.** Everything is sent as one command-line argument, which caps the payload at 128KiB on Linux (about 90kB of compressed files). `moshrc` hex-encodes the payload, so it allows about 40kB. See the note on `SSHRC_MAX_CMD_SIZE` under Advanced configuration.
+* **Your files are visible in process listings.** The contents of `~/.sshrc` and `~/.sshrc.d` usually travel inside the ssh command line, so other users on your machine and on the server may be able to read them via `ps` or `/proc/<pid>/cmdline` while the session starts. Do not put secrets (tokens, passwords, private keys) in them.
+* **Size limit.** sshrc sends its files as one command-line argument, which caps them at 128KiB on Linux (about 95kB of compressed files). Above that it uploads them in a separate first ssh connection, so large payloads cost a second login and are left on the server if that login never happens. `moshrc` hex-encodes the payload and has no upload fallback, so it allows about 40kB. See the note on `SSHRC_MAX_CMD_SIZE` under Advanced configuration.
 * **Symlinks are followed.** Files are archived with `tar -h`, so a symlink inside `~/.sshrc.d` sends the file it points to, wherever that is.
 * **Temporary files can be left behind.** The server-side directory is removed when your session ends, but a `kill -9` of the session or a lost connection can leave a `.<user>.sshrc.XXXX` directory in the server's temporary directory.
 * **ssh option parsing is hand-written.** sshrc has to know which ssh options take a value to find the hostname. It handles bundles such as `-vp 22`, attached values (`-p22`, `-oFoo=bar`) and `--`, but the list of value-taking options (`SSH_VALUE_OPTIONS` in `sshrc`) is fixed. If an ssh option is missing from it, its value will be mistaken for the hostname.
@@ -121,7 +121,7 @@ You may have different configurations for different servers. I recommend the fol
 
 ## Development
 
-Run the tests with `bash tests/test_sshrc_parse.sh` and `bash tests/test_moshrc.sh`. `tests/test_integration.sh` runs sshrc and moshrc against a real ssh and mosh server; it needs a login that works without a prompt, e.g. `SSHRC_TEST_HOST=localhost SSHRC_TEST_KEY=~/.ssh/key bash tests/test_integration.sh` (it skips itself otherwise). Run `bash tests/test_tmux.sh` for the tmux helper. Lint with `shellcheck -x -P SCRIPTDIR sshrc moshrc sshrc-tmux.sh tests/*.sh`.
+Run the tests with `bash tests/test_sshrc_parse.sh`, `bash tests/test_sshrc.sh` and `bash tests/test_moshrc.sh`. `tests/test_integration.sh` runs sshrc and moshrc against a real ssh and mosh server; it needs a login that works without a prompt, e.g. `SSHRC_TEST_HOST=localhost SSHRC_TEST_KEY=~/.ssh/key bash tests/test_integration.sh` (it skips itself otherwise). Run `bash tests/test_tmux.sh` for the tmux helper. Lint with `shellcheck -x -P SCRIPTDIR sshrc moshrc sshrc-tmux.sh tests/*.sh`.
 
 
 [sshrc-git]: https://aur.archlinux.org/packages/sshrc-git
