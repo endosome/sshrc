@@ -116,10 +116,11 @@ SSHHOME=\$(mktemp -d -t '$template') || { echo >&2 'sshrc: mktemp failed on the 
     # Too large for one argument: send the archive over the standard input
     # of a first connection, which unpacks it and prints the directory, then
     # log in with a second connection that only names that directory. This
-    # costs a second login (use ControlMaster to share one connection).
+    # costs a second login (use ControlMaster to share one connection). -T
+    # keeps a terminal, asked for by -t or RequestTTY, off the binary stream.
     local dir
     # shellcheck disable=SC2016  # expanded by the server
-    dir=$(ssh "${SSHARGS[@]}" -- "$DOMAIN" \
+    dir=$(ssh "${SSHARGS[@]}" -T -- "$DOMAIN" \
         'd=$(mktemp -d -t '"'$template'"') || exit 1
 if tar mxzf - -C "$d"; then printf "%s\n" "$d"; else rm -rf "$d"; exit 1; fi' \
         < "$stage/payload.tgz" | tail -n 1)

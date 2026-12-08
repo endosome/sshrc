@@ -26,7 +26,7 @@ mkdir "$work/bin" "$work/home" "$work/tmp"
 cat > "$work/bin/ssh" << 'STUB'
 #!/bin/bash
 tty=no
-while [ "$1" != -- ]; do [ "$1" = -t ] && tty=yes; shift; done
+while [ "$1" != -- ]; do case $1 in -t) tty=yes ;; -T) tty=no ;; esac; shift; done
 shift 2
 printf '%s %s\n' "$tty" "${#1}" >> "$SSH_STUB_LOG"
 [ -n "$SSH_STUB_FAIL_UPLOAD" ] && [ "$tty" = no ] && exit 255
