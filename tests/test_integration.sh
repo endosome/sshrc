@@ -91,6 +91,11 @@ if command -v mosh >/dev/null; then
   session_input='echo "rc=$FROMRC conf=$(cat $SSHHOME/.sshrc.d/conf)"; exit'
   run_session "$work/out5" bash "$repo/moshrc" --ssh="ssh ${ssh_opts[*]}" "$SSHRC_TEST_HOST"
   check "moshrc: .sshrc sourced and .sshrc.d delivered" file_contains 'rc=yes conf=cfg' "$work/out5"
+  # The oversized payload from test 5 is uploaded with mosh's --ssh command
+  session_input='echo "rc=$FROMRC conf=$(cat $SSHHOME/.sshrc.d/conf) blob=$(wc -c < $SSHHOME/.sshrc.d/blob)"; exit'
+  printf '%s\n' "$session_input" |
+    SSHHOME="$work/big" timeout 60 script -qec "stty rows 24 cols 80; $(printf '%q ' bash "$repo/moshrc" --ssh="ssh ${ssh_opts[*]}" "$SSHRC_TEST_HOST")" /dev/null > "$work/out6"
+  check "moshrc: oversized payload uploaded and delivered" file_contains 'rc=yes conf=cfg blob=150000' "$work/out6"
 else
   echo "skip - mosh not installed"
 fi

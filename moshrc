@@ -1,47 +1,25 @@
 #!/usr/bin/env bash
 # moshrc is an alternative to sshrc for mosh users
 
-
-function moshrc() {
-    local SSHHOME=${SSHHOME:=~}
-    if [ -f "$SSHHOME/.sshrc" ]; then
-        local files=.sshrc
-        if [ -d "$SSHHOME/.sshrc.d" ]; then
-            files="$files .sshrc.d"
-        fi
-        local payload remote_cmd
-        # $files is deliberately unquoted: it is a space-separated list of names
-        # shellcheck disable=SC2086
-        payload=$(tar czf - -h -C "$SSHHOME" $files | xxd -p; exit "${PIPESTATUS[0]}") || {
-            echo >&2 "moshrc: failed to archive $files in $SSHHOME"
-            return 1
-        }
-        # The script below is sent to the server as a single double-quoted
-        # string with \$ escapes for what the server must expand itself. The
-        # hex blobs are spliced in by ending the double quote, writing a
-        # $'...' literal around a $(...) that runs here, and reopening it.
-        # ShellCheck warns about that pattern, but it is intended.
-        # shellcheck disable=SC1078,SC1079,SC2027
-        remote_cmd="
-            command -v xxd >/dev/null 2>&1 || { echo >&2 \"sshrc requires xxd to be installed on the server, but it's not. Aborting.\"; exit 1; }
-            if [ -e /etc/motd ]; then cat /etc/motd; fi
-            if [ -e /etc/update-motd.d ]; then run-parts /etc/update-motd.d/; fi
-            SSHHOME=\$(mktemp -d -t .$(whoami).sshrc.XXXX) || { echo >&2 \"moshrc: mktemp failed on the server. Aborting.\"; exit 1; }
-            export SSHHOME
-            export SSHRCCLEANUP=\$SSHHOME
-            trap \"rm -rf \$SSHRCCLEANUP; exit\" 0
-            echo $'$(xxd -p < "${BASH_SOURCE[0]}")' | xxd -p -r > \$SSHHOME/moshrc
-            chmod +x \$SSHHOME/moshrc
-
-            echo $'$( cat << 'EOF' | xxd -p
+# Build the files the server needs in the directory $1, then archive them as
+# $1/payload.tgz: ~/.sshrc and ~/.sshrc.d, this script, and the two shell
+# start-up files that source ~/.sshrc. One compressed archive keeps the
+# script and start-up files to a few hundred bytes of the payload.
+function moshrc_archive() {
+    local stage=$1 root=$1/root
+    mkdir "$root" || return 1
+    ln -s "$SSHHOME/.sshrc" "$root/.sshrc" || return 1
+    if [ -d "$SSHHOME/.sshrc.d" ]; then
+        ln -s "$SSHHOME/.sshrc.d" "$root/.sshrc.d" || return 1
+    fi
+    cp "${BASH_SOURCE[0]}" "$root/moshrc" && chmod +x "$root/moshrc" || return 1
+    cat << 'EOF' > "$root/sshrc.bashrc" || return 1
 if [ -e /etc/bash.bashrc ]; then source /etc/bash.bashrc; fi
 if [ -e ~/.bashrc ]; then source ~/.bashrc; fi
 source $SSHHOME/.sshrc;
 export PATH=$PATH:$SSHHOME
 EOF
-)' | xxd -p -r > \$SSHHOME/sshrc.bashrc
-
-            echo $'$( cat << 'EOF' | xxd -p
+    cat << 'EOF' > "$root/bashsshrc" || return 1
 #!/usr/bin/env bash
 exec bash --rcfile <(echo '
 if [ -e /etc/bash.bashrc ]; then source /etc/bash.bashrc; fi
@@ -50,36 +28,143 @@ source '$SSHHOME'/.sshrc;
 export PATH=$PATH:'$SSHHOME'
 ') "$@"
 EOF
-)' | xxd -p -r > \$SSHHOME/bashsshrc
-            chmod +x \$SSHHOME/bashsshrc
+    chmod +x "$root/bashsshrc" || return 1
+    local files=".sshrc moshrc sshrc.bashrc bashsshrc"
+    if [ -e "$root/.sshrc.d" ]; then
+        files="$files .sshrc.d"
+    fi
+    # -h sends what the symlinks point to; $files is a space-separated list
+    # shellcheck disable=SC2086
+    tar czf "$stage/payload.tgz" -h -C "$root" $files || {
+        echo >&2 "moshrc: failed to archive the files in $SSHHOME"
+        return 1
+    }
+}
 
-            echo $'$payload' | xxd -p -r | tar mxzf - -C \$SSHHOME
-            export SSHHOME=\$SSHHOME
-            bash --rcfile \$SSHHOME/sshrc.bashrc
-            "
-        # The whole payload travels as a single argument, so the limit that
-        # matters is the length of that argument (Linux caps one argument at
-        # 128KiB, MAX_ARG_STRLEN), on both this machine and the server. The
-        # hex encoding is twice the size of the data, so this allows about
-        # 40kB of compressed files.
-        local max_cmd_size=${SSHRC_MAX_CMD_SIZE:-131072}
-        local cmd_size
-        cmd_size=$(printf %s "$remote_cmd" | LC_ALL=C wc -c)
-        if [ "$cmd_size" -ge "$max_cmd_size" ]; then
-            echo >&2 ".sshrc.d and .sshrc files are too large to send"
-            echo >&2 "command size: $cmd_size bytes, limit: $max_cmd_size bytes (override with SSHRC_MAX_CMD_SIZE)"
-            return 1
-        fi
-        mosh "$@" -- /bin/bash -c "$remote_cmd"
-    else
+# Print the script that the server runs in the mosh session. $1 is shell code
+# that sets SSHHOME to a new private directory, and $2 is code that fills it.
+# Single quotes throughout: the server expands all of this itself.
+# shellcheck disable=SC2016
+function moshrc_remote_cmd() {
+    printf '%s\n' \
+        'if [ -e /etc/motd ]; then cat /etc/motd; fi' \
+        'if [ -e /etc/update-motd.d ]; then run-parts /etc/update-motd.d/; fi' \
+        "$1" \
+        'export SSHHOME' \
+        'export SSHRCCLEANUP="$SSHHOME"' \
+        'trap '\''rm -rf "$SSHRCCLEANUP"; exit'\'' 0' \
+        "$2" \
+        'bash --rcfile "$SSHHOME/sshrc.bashrc"'
+}
+
+# Find what the upload needs in the mosh command line "$@": the host (the
+# first word that is not an option) in MOSHRC_HOST, the ssh command from
+# --ssh (default "ssh") in MOSHRC_SSH, and MOSHRC_LOCAL=1 for --local, where
+# the "server" is this machine.
+function moshrc_parse() {
+    MOSHRC_HOST='' MOSHRC_LOCAL='' MOSHRC_SSH=(ssh)
+    local ssh_words=
+    while (($#)); do
+        case $1 in
+        --) MOSHRC_HOST=$2; break ;;
+        --ssh=*) ssh_words=${1#--ssh=} ;;
+        --ssh) ssh_words=$2; shift ;;
+        --local) MOSHRC_LOCAL=1 ;;
+        --client | --server | --predict | --port | --family | --bind-server | --experimental-remote-ip | -p) shift ;;
+        -*) ;;
+        *) MOSHRC_HOST=$1; break ;;
+        esac
+        shift
+    done
+    if [ -n "$ssh_words" ]; then
+        # Split like mosh does (shell words, quotes honoured, nothing expanded).
+        mapfile -t MOSHRC_SSH < <(xargs printf '%s\n' <<< "$ssh_words") || return 1
+    fi
+    [ -n "$MOSHRC_HOST" ] || [ -n "$MOSHRC_LOCAL" ]
+}
+
+function moshrc() {
+    local SSHHOME=${SSHHOME:=~}
+    if [ ! -f "$SSHHOME/.sshrc" ]; then
         echo "No such file: $SSHHOME/.sshrc" >&2
         return 1
     fi
+    local stage
+    stage=$(mktemp -d "${TMPDIR:-/tmp}/moshrc.XXXXXX") || {
+        echo >&2 "moshrc: mktemp failed. Aborting."
+        return 1
+    }
+    if ! moshrc_archive "$stage"; then
+        rm -rf "$stage"
+        return 1
+    fi
+    local template
+    template=".$(whoami).sshrc.XXXX"
+    # Hex on one line: it can sit in a single-quoted string as it is.
+    local payload remote_cmd
+    payload=$(xxd -p < "$stage/payload.tgz" | tr -d '\n') || {
+        echo >&2 "moshrc: failed to encode the archive"
+        rm -rf "$stage"
+        return 1
+    }
+    remote_cmd=$(moshrc_remote_cmd \
+        "command -v xxd >/dev/null 2>&1 || { echo >&2 \"moshrc requires xxd to be installed on the server, but it's not. Aborting.\"; exit 1; }
+SSHHOME=\$(mktemp -d -t '$template') || { echo >&2 'moshrc: mktemp failed on the server. Aborting.'; exit 1; }" \
+        "printf '%s' '$payload' | xxd -p -r | tar mxzf - -C \"\$SSHHOME\" || { echo >&2 'moshrc: failed to unpack the files on the server. Aborting.'; exit 1; }")
+    # The whole payload travels as a single argument, so the limit that
+    # matters is the length of that argument (Linux caps one argument at
+    # 128KiB, MAX_ARG_STRLEN), on both this machine and the server. The
+    # hex encoding is twice the size of the data, so this allows about
+    # 60kB of compressed files.
+    local max_cmd_size=${SSHRC_MAX_CMD_SIZE:-131072}
+    local cmd_size
+    cmd_size=$(printf %s "$remote_cmd" | LC_ALL=C wc -c)
+    if [ "$cmd_size" -lt "$max_cmd_size" ]; then
+        rm -rf "$stage"
+        mosh "$@" -- /bin/bash -c "$remote_cmd"
+        return
+    fi
+    # Too large for one argument: upload the archive over the standard input
+    # of an ssh connection made with mosh's own --ssh command, which unpacks
+    # it and prints the directory, then start mosh with only that directory.
+    # -T keeps a terminal off the binary stream.
+    local MOSHRC_HOST MOSHRC_LOCAL MOSHRC_SSH upload dir
+    if ! moshrc_parse "$@"; then
+        echo >&2 "moshrc: cannot find the host in the mosh arguments to upload $cmd_size bytes of files"
+        rm -rf "$stage"
+        return 1
+    fi
+    # shellcheck disable=SC2016  # expanded by the server
+    upload='d=$(mktemp -d -t '"'$template'"') || exit 1
+if tar mxzf - -C "$d"; then printf "%s\n" "$d"; else rm -rf "$d"; exit 1; fi'
+    if [ -n "$MOSHRC_LOCAL" ]; then
+        dir=$(/bin/sh -c "$upload" < "$stage/payload.tgz" | tail -n 1)
+    else
+        dir=$("${MOSHRC_SSH[@]}" -T -- "$MOSHRC_HOST" "$upload" < "$stage/payload.tgz" | tail -n 1)
+    fi
+    rm -rf "$stage"
+    case $dir in
+    /*) ;;
+    *)
+        echo >&2 "moshrc: failed to upload $cmd_size bytes of .sshrc and .sshrc.d files"
+        return 1
+        ;;
+    esac
+    case $dir in
+    *\'* | *[[:space:]]*)
+        echo >&2 "moshrc: the server returned an unexpected directory name: $dir"
+        return 1
+        ;;
+    esac
+    mosh "$@" -- /bin/bash -c "$(moshrc_remote_cmd \
+        "SSHHOME='$dir'
+[ -d \"\$SSHHOME\" ] || { echo >&2 'moshrc: the uploaded files are missing on the server. Aborting.'; exit 1; }" \
+        :)"
 }
 
 # Only run when executed, so the function can also be sourced and reused
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
-    command -v xxd >/dev/null 2>&1 || { echo >&2 "sshrc requires xxd to be installed locally, but it's not. Aborting."; exit 1; }
+    command -v xxd >/dev/null 2>&1 || { echo >&2 "moshrc requires xxd to be installed locally, but it's not. Aborting."; exit 1; }
     if [ "$1" ]; then
         moshrc "$@"
     else
