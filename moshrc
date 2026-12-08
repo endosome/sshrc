@@ -83,6 +83,21 @@ function moshrc_parse() {
     [ -n "$MOSHRC_HOST" ] || [ -n "$MOSHRC_LOCAL" ]
 }
 
+# Start mosh with the user's arguments "$@" and run /bin/bash -c "$1" on the
+# server. mosh ends its options at the first "--" and passes any later one on
+# as the command, so add a "--" only when the user did not write one.
+function moshrc_mosh() {
+    local cmd=$1 arg
+    shift
+    for arg; do
+        if [ "$arg" = -- ]; then
+            mosh "$@" /bin/bash -c "$cmd"
+            return
+        fi
+    done
+    mosh "$@" -- /bin/bash -c "$cmd"
+}
+
 function moshrc() {
     local SSHHOME=${SSHHOME:=~}
     if [ ! -f "$SSHHOME/.sshrc" ]; then
@@ -121,7 +136,7 @@ SSHHOME=\$(mktemp -d -t '$template') || { echo >&2 'moshrc: mktemp failed on the
     cmd_size=$(printf %s "$remote_cmd" | LC_ALL=C wc -c)
     if [ "$cmd_size" -lt "$max_cmd_size" ]; then
         rm -rf "$stage"
-        mosh "$@" -- /bin/bash -c "$remote_cmd"
+        moshrc_mosh "$remote_cmd" "$@"
         return
     fi
     # Too large for one argument: upload the archive over the standard input
@@ -156,10 +171,10 @@ if tar mxzf - -C "$d"; then printf "%s\n" "$d"; else rm -rf "$d"; exit 1; fi'
         return 1
         ;;
     esac
-    mosh "$@" -- /bin/bash -c "$(moshrc_remote_cmd \
+    moshrc_mosh "$(moshrc_remote_cmd \
         "SSHHOME='$dir'
 [ -d \"\$SSHHOME\" ] || { echo >&2 'moshrc: the uploaded files are missing on the server. Aborting.'; exit 1; }" \
-        :)"
+        :)" "$@"
 }
 
 # Only run when executed, so the function can also be sourced and reused

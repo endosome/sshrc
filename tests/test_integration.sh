@@ -96,6 +96,10 @@ if command -v mosh >/dev/null; then
   printf '%s\n' "$session_input" |
     SSHHOME="$work/big" timeout 60 script -qec "stty rows 24 cols 80; $(printf '%q ' bash "$repo/moshrc" --ssh="ssh ${ssh_opts[*]}" "$SSHRC_TEST_HOST")" /dev/null > "$work/out6"
   check "moshrc: oversized payload uploaded and delivered" file_contains 'rc=yes conf=cfg blob=150000' "$work/out6"
+  # A "--" of the user's own before the host
+  session_input='echo dashdash-ok; exit'
+  run_session "$work/out6b" bash "$repo/moshrc" --ssh="ssh ${ssh_opts[*]}" -- "$SSHRC_TEST_HOST"
+  check "moshrc: user's -- before the host" file_contains 'dashdash-ok' "$work/out6b"
 else
   echo "skip - mosh not installed"
 fi

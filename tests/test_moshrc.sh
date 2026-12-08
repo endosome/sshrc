@@ -19,17 +19,30 @@ file_contains() { grep -qF -- "$1" "$2"; }
 dir_is_empty() { [[ -z $(ls -A "$1") ]]; }
 lines_in() { wc -l < "$1" | tr -d ' '; }
 
-# Stub mosh: log the size of the command, drop everything up to and
-# including "-- /bin/bash -c", then run the command locally in place of the
-# server. Stub ssh: log its words before "--" and the host, then run the
+# Stub mosh: parse the words like mosh, log the size of the command, then
+# run it locally in place of the server. Stub ssh: log its words before "--" and the host, then run the
 # command locally with the same standard input.
 mkdir "$work/bin" "$work/home" "$work/tmp"
 cat > "$work/bin/mosh" << 'STUB'
 #!/bin/bash
-while [ "$1" != -- ]; do shift; done
-shift 3
-printf 'mosh %s\n' "${#1}" >> "$STUB_LOG"
-exec /bin/bash -c "$1"
+# Like mosh: options may come anywhere until the first "--"; the first other
+# word is the host and the rest is the command.
+words=()
+while [ $# -gt 0 ]; do
+  case $1 in
+  --) shift; break ;;
+  -p | --ssh | --predict | --port | --family | --client | --server) shift 2 ;;
+  -*) shift ;;
+  *) words+=("$1"); shift ;;
+  esac
+done
+words+=("$@")
+if [ "${words[1]}" != /bin/bash ] || [ "${words[2]}" != -c ]; then
+  printf 'stub mosh: unexpected command: %s\n' "${words[*]:1}" >&2
+  exit 2
+fi
+printf 'mosh %s\n' "${#words[3]}" >> "$STUB_LOG"
+exec /bin/bash -c "${words[3]}"
 STUB
 cat > "$work/bin/ssh" << 'STUB'
 #!/bin/bash
@@ -89,7 +102,14 @@ SSHHOME="$work/big" run_session "$work/out4" -p 60001 --ssh="ssh -p 2222 -o 'Use
 check "--ssh: files delivered" file_contains 'rc=yes conf=cfg moshrc=x' "$work/out4"
 check "--ssh: command, quoted word and host passed on" file_contains 'ssh -p 2222 -o User=a b -T host=host' "$work/log"
 
-# 5. A failed upload is reported and mosh is not started
+# 5. A "--" of the user's own before the host is not doubled
+SSHHOME="$work/ok" run_session "$work/out5a" -- host
+check "user --: files delivered" file_contains 'rc=yes conf=cfg moshrc=x' "$work/out5a"
+SSHHOME="$work/big" run_session "$work/out5b" --ssh=ssh -- host
+check "user --, oversized: files delivered" file_contains 'rc=yes conf=cfg moshrc=x' "$work/out5b"
+check "user --, oversized: host found for the upload" file_contains 'ssh -T host=host' "$work/log"
+
+# 6. A failed upload is reported and mosh is not started
 : > "$work/log"
 SSHHOME="$work/big" STUB_FAIL_UPLOAD=1 bash "$repo/moshrc" host < /dev/null 2> "$work/err5"
 check "failed upload fails" exit_status_is $? 1
